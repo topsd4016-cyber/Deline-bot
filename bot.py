@@ -343,8 +343,8 @@ async def start(m: Message, state: FSMContext, command: CommandObject = None):
     if r["rules"]:
         return await home(m) if guard(m) else await need(m, state)
     await m.answer(E("brand") + T.WELCOME.format(max_pay=max_pay(), E_money=E("money") or "— "),
-                   reply_markup=IK(inline_keyboard=[[RULES_BTN()],
-                                                    [IB(text="Принимаю правила — начать", callback_data="agree", icon_custom_emoji_id=EID("brand"))]]))
+                   reply_markup=IK(inline_keyboard=[[IB(text="Начать зарабатывать", callback_data="agree", icon_custom_emoji_id=EID("money"))],
+                                                    [RULES_BTN()]]))
 
 async def home(m: Message):
     """главный экран для тех, кто уже в команде"""
@@ -1419,8 +1419,8 @@ async def cb_resume(c: CallbackQuery, state: FSMContext):
     st = step_of(c.from_user.id)
     if st == "start":
         return await c.message.answer(E("brand") + T.WELCOME.format(max_pay=max_pay(), E_money=E("money") or "— "),
-                   reply_markup=IK(inline_keyboard=[[RULES_BTN()],
-                                                    [IB(text="Принимаю правила — начать", callback_data="agree", icon_custom_emoji_id=EID("brand"))]]))
+                   reply_markup=IK(inline_keyboard=[[IB(text="Начать зарабатывать", callback_data="agree", icon_custom_emoji_id=EID("money"))],
+                                                    [RULES_BTN()]]))
     if st == "done":
         return await home(c.message)
     await need(c.message, state, user=c.from_user)
