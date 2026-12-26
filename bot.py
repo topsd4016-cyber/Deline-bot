@@ -113,11 +113,17 @@ for _sql in ("ALTER TABLE users ADD COLUMN in_group INTEGER DEFAULT 0",
              "ALTER TABLE users ADD COLUMN lesson_at INTEGER",
              "ALTER TABLE users ADD COLUMN sub INTEGER DEFAULT 0",
              "ALTER TABLE users ADD COLUMN quiz INTEGER DEFAULT 0",
-             "ALTER TABLE users ADD COLUMN quiz_err INTEGER DEFAULT 0"):
+             "ALTER TABLE users ADD COLUMN quiz_err INTEGER DEFAULT 0",
+             "ALTER TABLE users ADD COLUMN src TEXT",
+             "ALTER TABLE users ADD COLUMN last_act INTEGER",
+             "ALTER TABLE users ADD COLUMN nudge_n INTEGER DEFAULT 0",
+             "CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, ev TEXT, at INTEGER, info TEXT)"):
     try:
         db.execute(_sql); db.commit()
     except sqlite3.OperationalError:
         pass
+
+db.execute("UPDATE users SET last_act=? WHERE last_act IS NULL", (int(time.time()),)); db.commit()
 
 def _migrate_onboarding():
     # те, кто уже был в команде до новой воронки, проходят её не заново
@@ -242,7 +248,8 @@ RULES_BTN = lambda: IB(text="Правила агентства", url=T.RULES_URL
 ADMIN_KB = IK(inline_keyboard=[
     [IB(text="Статистика", callback_data="a:stats"), IB(text="Рекрутеры", callback_data="a:users")],
     [IB(text="Заявки на вывод", callback_data="a:payouts"), IB(text="Ссылки", callback_data="a:links")],
-    [IB(text="Команды", callback_data="a:help")],
+    [IB(text="Воронка", callback_data="a:funnel"), IB(text="Кто застрял", callback_data="a:stuck")],
+    [IB(text="Слежка: вкл/выкл", callback_data="a:watch"), IB(text="Команды", callback_data="a:help")],
 ])
 
 class S(StatesGroup):
@@ -271,6 +278,33 @@ async def notify_admins(text, kb=None):
             logging.warning("admin notify failed: %s", e)
 
 K = SHARE / 100
+# ---------- слежка за воронкой ----------
+EV_TEXT = {
+    "start": "🆕 нажал /start", "rules": "📜 принял правила", "sub": "📢 подписался на канал",
+    "lesson": "📺 открыл обучение", "lesson_txt": "📄 выбрал текстовое обучение", "learned": "✅ прошёл обучение",
+    "quiz_err": "❌ ошибся в тесте", "quiz_ok": "🧠 сдал тест", "group": "👥 вступил в группу",
+    "done": "🎉 получил ссылку — готов работать", "nudge": "🔔 получил напоминание", "blocked": "⛔ заблокировал бота",
+    "back": "↩️ вернулся по напоминанию",
+}
+PROGRESS_EV = {"start", "rules", "sub", "lesson", "lesson_txt", "learned", "quiz_ok", "group", "done", "back"}
+
+def who(uid):
+    u = q1("SELECT name, username, src FROM users WHERE id=?", uid)
+    if not u: return f"<code>{uid}</code>"
+    return (f"{u['name'] or '—'} @{u['username'] or '—'} · <code>{uid}</code>"
+            + (f" · из <b>{u['src']}</b>" if u["src"] else ""))
+
+async def track(uid, ev, info=""):
+    try:
+        now = int(time.time())
+        ex("INSERT INTO events(user_id,ev,at,info) VALUES(?,?,?,?)", uid, ev, now, info)
+        if ev in PROGRESS_EV:
+            ex("UPDATE users SET last_act=?, nudge_n=0 WHERE id=?", now, uid)
+        if setting("watch") != "0" and not is_admin(uid):
+            await notify_admins(f"{EV_TEXT.get(ev, ev)}{(' — ' + info) if info else ''}\n{who(uid)}")
+    except Exception as e:
+        logging.warning("track: %s", e)
+
 def max_pay():
     return money(70000 * K)
 
@@ -291,10 +325,10 @@ async def start(m: Message, state: FSMContext, command: CommandObject = None):
             ref = int(arg[4:])
             if ref == u.id or not q1("SELECT 1 FROM users WHERE id=? AND rules=1", ref):
                 ref = None
-        ex("INSERT INTO users(id,username,name,joined,ref_by) VALUES(?,?,?,?,?)",
-           u.id, u.username, u.full_name, int(time.time()), ref)
-        await notify_admins(f"Новый пользователь: {u.full_name} @{u.username or '—'} · <code>{u.id}</code>"
-                            + (f"\nпригласил <code>{ref}</code>" if ref else ""))
+        src = "ref" if ref else (arg[:32] if arg and all(ch.isalnum() or ch in "_-" for ch in arg) else "")
+        ex("INSERT INTO users(id,username,name,joined,ref_by,src,last_act) VALUES(?,?,?,?,?,?,?)",
+           u.id, u.username, u.full_name, int(time.time()), ref, src or None, int(time.time()))
+        await track(u.id, "start", f"пригласил {ref}" if ref else "")
         if ref:
             try:
                 await bot.send_message(ref, f"{E('gift')}По твоему приглашению пришёл <b>{u.first_name}</b>. "
@@ -346,6 +380,7 @@ async def check_pool():
 @dp.callback_query(F.data == "agree")
 async def cb_agree(c: CallbackQuery, state: FSMContext):
     ex("UPDATE users SET rules=1 WHERE id=?", c.from_user.id)
+    await track(c.from_user.id, "rules")
     await c.answer()
     try:
         await c.message.edit_reply_markup(reply_markup=IK(inline_keyboard=[[RULES_BTN()]]))
@@ -397,6 +432,7 @@ async def cb_subbed(c: CallbackQuery):
     if not await chan_member(c.from_user.id):
         return await c.answer("Сначала подпишись на канал — кнопка выше.", show_alert=True)
     ex("UPDATE users SET sub=1 WHERE id=?", c.from_user.id)
+    await track(c.from_user.id, "sub")
     await c.answer()
     try: await c.message.edit_reply_markup(reply_markup=None)
     except Exception: pass
@@ -454,6 +490,7 @@ async def send_lesson(m: Message, uid, gate=False):
             [IB(text="Сколько платят", callback_data="rt:0", icon_custom_emoji_id=EID("rates"))]])
     if gate:
         ex("UPDATE users SET lesson_at=? WHERE id=?", int(time.time()), uid)
+        await track(uid, "lesson")
     fid = setting("lesson_file_id")
     try:
         if fid:
@@ -479,6 +516,7 @@ async def cb_lesson(c: CallbackQuery):
     if not r: return await c.answer()
     if c.data == "ls:txt":
         await c.answer()
+        await track(uid, "lesson_txt")
         for part in T.LESSON_TEXT[:-1]:
             await c.message.answer(part)
         return await c.message.answer(T.LESSON_TEXT[-1], reply_markup=IK(inline_keyboard=[
@@ -491,6 +529,7 @@ async def cb_lesson(c: CallbackQuery):
     if r["learned"]:
         return
     ex("UPDATE users SET learned=1 WHERE id=?", uid)
+    await track(uid, "learned", "текстом" if c.data == "ls:read" else "видео")
     await send_quiz(c.message, uid)
 
 def quiz_card(i):
@@ -518,6 +557,7 @@ async def cb_quiz(c: CallbackQuery):
     if j != ok:
         err = (cur["quiz_err"] or 0) + 1
         ex("UPDATE users SET quiz_err=? WHERE id=?", err, uid)
+        await track(uid, "quiz_err", f"вопрос {i+1}: «{opts[j]}»")
         if err == 1:
             return await c.answer(f"Неправильно. Пересмотри в обучении {where} и попробуй ещё раз.", show_alert=True)
         return await c.answer(f"Снова мимо. Правильный ответ: «{opts[ok]}». {why}", show_alert=True)
@@ -528,6 +568,7 @@ async def cb_quiz(c: CallbackQuery):
     if i + 1 < len(T.QUIZ):
         txt, kb = quiz_card(i + 1)
         return await c.message.answer(txt, reply_markup=kb)
+    await track(uid, "quiz_ok")
     await c.message.answer(f"{E('ok') or E('brand')}<b>Тест пройден</b> — ты готов к работе.")
     await after_learn(c.message, uid)
 
@@ -537,6 +578,8 @@ async def after_learn(m: Message, uid):
     await finish(m, uid)
 
 async def finish(m: Message, uid):
+    if not q1("SELECT 1 FROM events WHERE user_id=? AND ev='done'", uid):
+        await track(uid, "done")
     await m.answer(E("brand") + T.JOINED, reply_markup=menu_kb())
     await send_link(m, uid)
 
@@ -602,6 +645,7 @@ async def cb_joined(c: CallbackQuery):
     if not await is_member(c.from_user.id):
         return await c.answer("Сначала вступи в группу — кнопка выше.", show_alert=True)
     ex("UPDATE users SET in_group=1 WHERE id=?", c.from_user.id)
+    await track(c.from_user.id, "group")
     await c.answer()
     try: await c.message.edit_reply_markup(reply_markup=None)
     except Exception: pass
@@ -940,6 +984,15 @@ async def cb_admin(c: CallbackQuery, state: FSMContext):
             f"Ссылок: свободно {free}, выдано {used}.\n\n"
             "Чтобы добавить — пришли строки в формате:\n<code>utm-метка ссылка короткая_ссылка</code>\n"
             "(короткую можно не писать), по одной кампании на строку. Или /start для отмены.")
+    elif a == "funnel":
+        await c.message.answer(funnel_text())
+    elif a == "stuck":
+        await c.message.answer(stuck_text())
+    elif a == "watch":
+        on = setting("watch") == "0"
+        setting("watch", "1" if on else "0")
+        await c.message.answer("Слежка включена: буду присылать каждый шаг каждого человека." if on
+                               else "Слежка выключена. Воронка и «Кто застрял» работают как раньше.")
     elif a == "help":
         await c.message.answer(
             "<b>Команды</b>\n\n"
@@ -949,7 +1002,8 @@ async def cb_admin(c: CallbackQuery, state: FSMContext):
             "• <code>/warn ID</code> — предупреждение\n"
             "• <code>/ban ID</code> / <code>/unban ID</code>\n"
             "• <code>/bonus ID сумма комментарий</code> — ручная корректировка баланса (можно минус)\n"
-            "• <code>/user ID</code> — подробно по рекрутеру\n\n"
+            "• <code>/user ID</code> или <code>/user @ник</code> — карточка человека: шаг, источник, история\n"
+            "• Ссылка с меткой источника: <code>t.me/БОТ?start=pvz</code> — метка видна в воронке\n\n"
             "Новые кампании: кабинет Яндекса → Кампании → «+» → название и UTM-метка (например r001), "
             "«Саморегистрация курьера» → Сохранить → скопировать ссылку и короткую.")
 
@@ -1128,9 +1182,16 @@ async def emoji_ids(m: Message):
             out.append(f'<tg-emoji emoji-id="{e.custom_emoji_id}">⭐</tg-emoji>  <code>{e.custom_emoji_id}</code>')
     await m.answer("\n".join(out))
 
-def _uid(args):
+def _uid_old(args):
     try: return int((args or "").split()[0])
     except (ValueError, IndexError): return None
+
+def _uid(args):
+    a = (args or "").strip().split()
+    if not a: return None
+    if a[0].lstrip("-").isdigit(): return int(a[0])
+    r = q1("SELECT id FROM users WHERE lower(username)=?", a[0].lstrip("@").lower())
+    return r["id"] if r else None
 
 @dp.message(Command("say"))
 async def say(m: Message, command: CommandObject):
@@ -1174,9 +1235,17 @@ async def user_info(m: Message, command: CommandObject):
     u = q1("SELECT * FROM users WHERE id=?", uid) if uid else None
     if not u: return await m.answer("Не нашёл")
     s = stats_for(uid)
-    await m.answer(f"{u['name']} @{u['username'] or '—'}\nUTM: {u['utm']}\nПредупреждений: {u['warns']}\n"
+    ev = q("SELECT * FROM events WHERE user_id=? ORDER BY id DESC LIMIT 12", uid)
+    hist = "\n".join(f"{fmt_t(e['at'])}  {EV_TEXT.get(e['ev'], e['ev'])}{(' — ' + e['info']) if e['info'] else ''}"
+                     for e in reversed(ev)) or "—"
+    await m.answer(f"<b>{u['name']}</b> @{u['username'] or '—'} · <code>{uid}</code>\n"
+                   f"Источник: {u['src'] or '—'} · пришёл {fmt_t(u['joined'])}\n"
+                   f"Шаг: <b>{STEP_NAME.get(step_of(uid), step_of(uid))}</b> · последняя активность {ago(u['last_act'] or u['joined'])}\n"
+                   f"Тест: {min(u['quiz'] or 0, len(T.QUIZ))}/{len(T.QUIZ)}, ошибок сейчас {u['quiz_err'] or 0} · напоминаний {u['nudge_n'] or 0}\n"
+                   f"UTM: {u['utm'] or '—'} · предупреждений: {u['warns']}\n"
                    f"Лидов: {s['leads']}, активных: {s['active']}, заказов: {s['orders']}\n"
-                   f"Заработано: {money(s['earned'])} ₽, выплачено: {money(s['paid'])} ₽, баланс: {money(s['balance'])} ₽")
+                   f"Заработано: {money(s['earned'])} ₽, выплачено: {money(s['paid'])} ₽, баланс: {money(s['balance'])} ₽\n\n"
+                   f"<b>История</b>\n{hist}")
 
 @dp.message(Command("all"))
 async def all_start(m: Message, state: FSMContext):
@@ -1263,10 +1332,140 @@ async def cmd_backup(m: Message):
     await make_backup(force=True)
     await m.answer("Бэкап сохранён и закреплён в чате.")
 
+STEP_NAME = {"start": "не принял правила", "sub": "подписка на канал", "learn": "обучение",
+             "quiz": "тест", "group": "вступление в группу", "done": "работает"}
+
+def fmt_t(ts):
+    return datetime.utcfromtimestamp((ts or 0) + 3 * 3600).strftime("%d.%m %H:%M") if ts else "—"
+
+def ago(ts):
+    if not ts: return "—"
+    d = int(time.time() - ts)
+    if d < 3600: return f"{d // 60} мин назад"
+    if d < 86400: return f"{d // 3600} ч назад"
+    return f"{d // 86400} дн назад"
+
+def funnel_text():
+    us = q("SELECT * FROM users WHERE is_admin=0")
+    if not us: return "Пока никого."
+    def block(rows):
+        n = len(rows)
+        st = [step_of(u["id"]) for u in rows]
+        order = ["start", "sub", "learn", "quiz", "group", "done"]
+        idx = {k: i for i, k in enumerate(order)}
+        reached = lambda k: sum(1 for x in st if idx[x] > idx[k] or (k == "done" and x == "done"))
+        leads = sum(1 for u in rows if stats_for(u["id"])["leads"] > 0)
+        lines = [("Нажали /start", n), ("Приняли правила", reached("start")), ("Подписались", reached("sub")),
+                 ("Прошли обучение", reached("learn")), ("Сдали тест", reached("quiz")),
+                 ("Вступили в группу и получили ссылку", reached("group")), ("Привели хотя бы 1 кандидата", leads)]
+        out = []; prev = None
+        for name, v in lines:
+            pct = f" ({round(v / prev * 100)}% от прошлого)" if prev else ""
+            out.append(f"{name}: <b>{v}</b>{pct}"); prev = v or None
+        return "\n".join(out)
+    txt = "<b>Воронка</b>\n\n" + block(us)
+    srcs = {}
+    for u in us: srcs.setdefault(u["src"] or "без метки", []).append(u)
+    if len(srcs) > 1 or "без метки" not in srcs:
+        txt += "\n\n<b>По источникам</b>"
+        for k, rows in sorted(srcs.items(), key=lambda x: -len(x[1])):
+            done = sum(1 for u in rows if step_of(u["id"]) == "done")
+            txt += f"\n{k}: пришло {len(rows)}, дошли до ссылки {done}"
+    return txt
+
+def stuck_text():
+    rows = [u for u in q("SELECT * FROM users WHERE is_admin=0 AND banned=0 ORDER BY joined DESC")
+            if step_of(u["id"]) != "done"][:30]
+    if not rows: return "Никто не застрял — все дошли до ссылки."
+    out = [f"• {u['name'] or '—'} @{u['username'] or '—'} <code>{u['id']}</code> — <b>{STEP_NAME[step_of(u['id'])]}</b>, "
+           f"{ago(u['last_act'] or u['joined'])}, напоминаний {u['nudge_n'] or 0}" for u in rows]
+    return "<b>Кто застрял</b> (последние 30)\n\n" + "\n".join(out) + "\n\nПодробно: /user ID"
+
+# ---------- напоминания тем, кто не дошёл до конца ----------
+NUDGE_HOURS = [float(x) for x in os.environ.get("NUDGE_HOURS", "1,6,24,72").split(",") if x.strip()]
+WORK_NUDGE_HOURS = [float(x) for x in os.environ.get("WORK_NUDGE_HOURS", "24,72").split(",") if x.strip()]
+
+def nudge_text(st, n, uid):
+    left = len(T.QUIZ) - min(q1("SELECT quiz FROM users WHERE id=?", uid)["quiz"] or 0, len(T.QUIZ))
+    mp = max_pay()
+    variants = {
+        "start": [f"Ты остановился в одном шаге от старта 👀\n\nПрими правила — и уже через 10 минут у тебя будет своя ссылка, "
+                  f"по которой можно зарабатывать до <b>{mp} ₽</b> за одного курьера.",
+                  "Твоё место в DELINE всё ещё свободно. Другие рекрутеры уже приводят людей и получают выплаты — а ты ещё даже не начал."],
+        "sub":   ["Ты так и не подписался на канал DELINE — без этого обучение не откроется. Это один клик 👇",
+                  "Обучение уже ждёт тебя, осталось только подписаться на канал. Не теряй время — другие уже зарабатывают."],
+        "learn": [f"Ты ещё не прошёл обучение 📺\n\nВсего 5 минут — и ты будешь знать, как зарабатывать до <b>{mp} ₽</b> за одного курьера.",
+                  "Ты ещё не начал зарабатывать — а всё, что для этого нужно, в 5-минутном видео. Посмотри его сегодня."],
+        "quiz":  [f"Ты не дошёл до конца теста 🧠\n\nНичего страшного — можно пробовать сколько угодно раз. Осталось вопросов: <b>{left}</b>.",
+                  f"Тест — последнее, что отделяет тебя от своей ссылки. Осталось <b>{left}</b> вопр. — давай добьём."],
+        "group": ["Остался последний шаг — вступить в группу 👥\n\nСразу после этого получишь личную ссылку и сможешь начать зарабатывать.",
+                  "Ты в шаге от своей ссылки. Вступи в группу — и начинай приводить людей."],
+        "work":  ["У тебя уже есть ссылка, но пока ни одного кандидата 🤔\n\nОткрой «Тексты» — там готовые сообщения. "
+                  "Скопируй и отправь в пару чатов с подработкой, этого хватит для первых откликов.",
+                  "Ты ещё не начал зарабатывать. Первый курьер — это самое сложное, дальше проще. "
+                  "Возьми готовый текст в «Тексты» и разошли в 3–5 чатов сегодня."],
+    }
+    return variants[st][n % 2]
+
+def nudge_kb(st):
+    if st == "work":
+        return None
+    return IK(inline_keyboard=[[IB(text="Продолжить", callback_data="resume", icon_custom_emoji_id=EID("brand"))]])
+
+@dp.callback_query(F.data == "resume")
+async def cb_resume(c: CallbackQuery, state: FSMContext):
+    await c.answer()
+    await track(c.from_user.id, "back")
+    st = step_of(c.from_user.id)
+    if st == "start":
+        return await c.message.answer(E("brand") + T.WELCOME.format(max_pay=max_pay(), E_money=E("money") or "— "),
+                   reply_markup=IK(inline_keyboard=[[RULES_BTN()],
+                                                    [IB(text="Принимаю правила — начать", callback_data="agree", icon_custom_emoji_id=EID("brand"))]]))
+    if st == "done":
+        return await home(c.message)
+    await need(c.message, state, user=c.from_user)
+
+async def nudge_loop():
+    await asyncio.sleep(30)
+    while True:
+        try:
+            now = time.time()
+            for u in q("SELECT * FROM users WHERE is_admin=0 AND banned=0 AND COALESCE(nudge_n,0) < 90"):
+                st = step_of(u["id"]); n = u["nudge_n"] or 0
+                if st == "done":
+                    if stats_for(u["id"])["leads"] > 0: continue
+                    sched, kind = WORK_NUDGE_HOURS, "work"
+                    d = q1("SELECT at FROM events WHERE user_id=? AND ev='done' ORDER BY id DESC LIMIT 1", u["id"])
+                    base = d["at"] if d else (u["last_act"] or u["joined"])
+                else:
+                    sched, kind = NUDGE_HOURS, st
+                    base = u["last_act"] or u["joined"]
+                if n >= len(sched) or now - (base or now) < sched[n] * 3600:
+                    continue
+                ln = q1("SELECT at FROM events WHERE user_id=? AND ev='nudge' ORDER BY id DESC LIMIT 1", u["id"])
+                gap = (sched[n] - (sched[n - 1] if n else 0)) * 3600 * 0.9
+                if ln and now - ln["at"] < gap:
+                    continue
+                try:
+                    await bot.send_message(u["id"], nudge_text(kind, n, u["id"]), reply_markup=nudge_kb(kind))
+                    ex("UPDATE users SET nudge_n=? WHERE id=?", n + 1, u["id"])
+                    await track(u["id"], "nudge", f"№{n + 1}, шаг: {STEP_NAME.get(st, st)}")
+                except Exception as e:
+                    if "blocked" in str(e).lower() or "deactivated" in str(e).lower():
+                        ex("UPDATE users SET nudge_n=99 WHERE id=?", u["id"])
+                        await track(u["id"], "blocked")
+                    else:
+                        logging.warning("nudge %s: %s", u["id"], e)
+                await asyncio.sleep(0.1)
+        except Exception as e:
+            logging.warning("nudge loop: %s", e)
+        await asyncio.sleep(300)
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     asyncio.create_task(reminder_loop())
     asyncio.create_task(backup_loop())
+    asyncio.create_task(nudge_loop())
     await bot.set_my_commands([])
     print("Бот запущен. Остановить — Ctrl+C")
     await dp.start_polling(bot)
